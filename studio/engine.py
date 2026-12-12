@@ -4,7 +4,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import agents, gitops as git
+from . import quality, context, agents, gitops as git
 from .core import (digest, encode, event, handoff, load, location, lock, read,
                    require, save, waiting)
 
@@ -20,9 +20,12 @@ def packet(p, row, tree):
 
 
 def worker(p, row, data):
-    settings = p["settings"]
+    settings = dict(p["settings"], _pulse=location(p["id"]) / "pulse" / (row["id"] + ".json"))
     records = []
-    if p["mode"] == "manual":
+    if row.get("draft") and row["attempts"] == 1:
+        files = load(location(p["id"]) / "draft.json")
+        records.append(p["intake"])
+    elif p["mode"] == "manual":
         name = location(p["id"]) / "inbox" / (row["id"] + ".json")
         require(name.exists(), f"Supply a JSON path-to-text map at {name}")
         files = load(name)
@@ -37,7 +40,7 @@ def worker(p, row, data):
         require(len(files) == len(response["files"]), "Duplicate paths")
     git.inspect_files(row, files)
     findings = []
-    if p["mode"] == "codex":
+    if p["mode"] == "codex" and row["policy"]["critic"]:
         critique, meta = agents.invoke("critic", dict(outcome=p["outcome"], criteria=row["criteria"],
                                                     files=files), settings)
         records.append(meta)
@@ -52,6 +55,7 @@ def verify(p, row):
     command = p["settings"].get("checks", {}).get(row["id"])
     if command:
         require(isinstance(command, list) and all(isinstance(s, str) for s in command), "Expected argv")
+        save(location(p["id"]) / "pulse" / (row["id"] + ".json"), dict(at=int(time.time()), role="test", event="running"))
         run = subprocess.run(command, cwd=row["tree"], capture_output=True,
                              timeout=p["settings"].get("timeout", 300))
         log = run.stdout + run.stderr
@@ -84,8 +88,41 @@ def finish(p, row, result):
     git.commit(p, row, files)
     event(p, "committed", row["id"], sha=row["candidate"])
     verify(p, row)
+    if auto(p, row):
+        return
     row.update(state="review", reason="Inspect the candidate and record evidence for each criterion.")
     event(p, "review", row["id"], sha=row["candidate"])
+
+
+def auto(p, row):
+    rules = p["settings"].get("contracts", {}).get(row["id"])
+    if not rules or any(r["kind"] == "human" for r in rules):
+        return False
+    if git.head(p["target"]) != row["base"]:
+        git.refresh(p, row)
+        verify(p, row)
+    evidence = quality.proofs(row, rules)
+    require(evidence, "No evidence")
+    git.integrate(p, row)
+    row.update(state="done", evidence=evidence, reason="")
+    event(p, "auto-integrated", row["id"], sha=row["candidate"])
+    return True
+
+
+def certify(project, issue, sha, settings):
+    with lock(location(project) / "lease"):
+        p = read(project)
+        row = p["issues"][issue]
+        require(p["mode"] != "mirror" and row["state"] == "review" and row["candidate"] == sha,
+                "Stale or external candidate")
+        git.verify_candidate(p, row)
+        for key in ("contracts", "checks"):
+            if issue in settings.get(key, {}):
+                p["settings"].setdefault(key, {})[issue] = settings[key][issue]
+        verify(p, row)
+        if not auto(p, row):
+            event(p, "checks-recorded", issue, sha=sha)
+        return p
 
 
 def run(project, limit=8, jobs=3):
@@ -111,6 +148,9 @@ def run(project, limit=8, jobs=3):
                     tree = git.prepare(p, row)
                     data = packet(p, row, tree)
                     row["packet_chars"] = len(encode(data))
+                    row["policy"] = context.policy(p, row)
+                    if row.get("draft") and row["attempts"] == 1 and not row["policy"]["recent_rejection"] and p["settings"].get("critic") != "always":
+                        row["policy"].update(critic=False, reason="direct draft")
                     save(location(project) / "handoffs" / (row["id"] + ".json"), handoff(p, row))
                     event(p, "prepared", row["id"], base=row["base"])
                     active[pool.submit(worker, p, row, data)] = row
@@ -162,4 +202,6 @@ def decide(project, issue, action, sha="", note="", evidence=None):
             raise ValueError("Unknown decision")
         row["thread"].append(dict(role="operator", action=action, note=note, sha=sha))
         event(p, action, issue, sha=row.get("candidate"), note=note)
+        if action in ("accept", "reject") and p["mode"] == "codex":
+            context.learn(p, row, action)
         return p

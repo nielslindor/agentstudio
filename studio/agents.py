@@ -3,6 +3,8 @@ import json
 import shutil
 import subprocess
 import tempfile
+import time
+import threading
 from pathlib import Path
 
 from .core import encode, require, save, validate
@@ -58,20 +60,52 @@ def invoke(role, packet, settings):
             value = profile.get(name, settings.get(name))
             if value:
                 cmd += ["--model", value] if name == "model" else ["-c", "model_reasoning_effort=" + json.dumps(value)]
-        run = subprocess.run(cmd + ["-"], cwd=folder, input=encode(packet).encode(), capture_output=True,
-                             timeout=settings.get("timeout", 300))
         meta = {"role": role, "chars": len(encode(packet))}
-        for line in run.stdout.splitlines():
+        pulse = settings.get("_pulse")
+        def mark(event):
+            if pulse:
+                save(pulse, dict(at=int(time.time()), role=role, event=event))
+        mark("starting")
+        with subprocess.Popen(cmd + ["-"], cwd=folder, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL) as proc:
+            failures = []
+            def stream():
+                for line in proc.stdout:
+                    try:
+                        entry = json.loads(line)
+                    except ValueError:
+                        continue
+                    kind = entry.get("type")
+                    if kind in ("thread.started", "turn.started", "item.started", "item.completed",
+                                "turn.completed", "turn.failed", "error"):
+                        mark(kind)
+                    if kind == "turn.completed":
+                        meta["usage"] = entry.get("usage")
+                    if kind == "thread.started":
+                        meta["thread"] = entry.get("thread_id")
+                    if kind == "error":
+                        message = entry.get("message", "").lower()
+                        for needle, cause in [("not supported", "unsupported model or option"),
+                                              ("quota", "quota"), ("rate limit", "rate limit"),
+                                              ("login", "authentication"), ("unauthorized", "authentication"),
+                                              ("connection", "connection")]:
+                            if needle in message:
+                                failures.append(cause)
+                                break
+            reader = threading.Thread(target=stream, daemon=True)
+            reader.start()
             try:
-                entry = json.loads(line)
-            except ValueError:
-                continue
-            if entry.get("type") == "turn.completed":
-                meta["usage"] = entry.get("usage")
-            if entry.get("type") == "thread.started":
-                meta["thread"] = entry.get("thread_id")
-        require(run.returncode == 0 and (folder / "result.json").exists(),
-                f"Codex {role} failed. Check login, model, quota and CLI flags. Exit {run.returncode}.")
+                proc.stdin.write(encode(packet).encode())
+                proc.stdin.close()
+                proc.wait(timeout=settings.get("timeout", 300))
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                raise ValueError(f"Codex {role} timeout. Check last event and service availability.")
+            finally:
+                reader.join(timeout=3)
+            cause = failures[-1] if failures else "check login, model, quota and CLI flags"
+            require(proc.returncode == 0 and (folder / "result.json").exists(),
+                    f"Codex {role} failed ({cause}). Exit {proc.returncode}.")
         return json.loads((folder / "result.json").read_text(encoding="utf-8")), meta
 
 
