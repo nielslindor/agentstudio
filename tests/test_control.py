@@ -119,6 +119,10 @@ class Control(unittest.TestCase):
         self.assertEqual(p["revisions"][0]["affected"], ["label", "other"])
         self.assertFalse(policy.eligible(p, p["issues"]["other"]))
         self.assertNotIn("candidate", p["issues"]["other"])
+        from studio.web import call
+        details = call("detail", {"id": p["id"]})
+        self.assertEqual(details["coverage"][0]["criterion"], "Says start")
+        self.assertEqual(details["coverage"][0]["state"], "open")
 
     def test_memory_separation_and_pins(self):
         rules = home() / "guide.md"
