@@ -1,5 +1,6 @@
 """A read-only bridge to KICKBACK's existing director. No production dispatch."""
-import json
+import re
+from .gitops import git
 import subprocess
 import sys
 from pathlib import Path
@@ -25,10 +26,35 @@ def snapshot(root):
     return plan, tickets, work
 
 
+def shared_holds(root, work):
+    groups = {}
+    for task in work:
+        match = re.search(r"worktree ([a-z0-9_-]+)", str(task.get("parked", "")), re.I)
+        if match:
+            groups.setdefault(match[1], []).append(task["id"])
+    if not groups or not (root / ".git").exists():
+        return []
+    entries = git(root, "worktree", "list", "--porcelain").split("\n\n")
+    results = []
+    for label, tasks in groups.items():
+        paths = [Path(line[9:]) for block in entries for line in block.splitlines()
+                 if line.startswith("worktree ") and Path(line[9:]).parent.name == label]
+        result = dict(worktree=label, affected=tasks, found=False,
+                      next="Locate the checkout and confirm ownership with the upstream director.")
+        if len(paths) == 1 and paths[0].is_dir():
+            path = paths[0]
+            result.update(found=True, path=str(path), detached=git(path, "branch", "--show-current") == "",
+                          dirty=bool(git(path, "status", "--porcelain")),
+                          next="Review local changes with the director before integration. Retest the linked tasks together.")
+        results.append(result)
+    return sorted(results, key=lambda x: -len(x["affected"]))
+
+
 def sync(root, test=False):
     root = Path(root).resolve()
     plan, tickets, work = snapshot(root)
     fingerprint = digest(encode([tickets, work]))
+    holds = shared_holds(root, work)
     report = {}
     if test:
         for key, args in [("producer", ["tools/studio.py", "--brief"]),
@@ -47,9 +73,9 @@ def sync(root, test=False):
     else:
         p = create(plan, target=root, mode="mirror")
     with lock(location(p["id"]) / "lease"):
-        if p.get("fingerprint") == fingerprint and (not test or p.get("verification") == report):
+        if p.get("fingerprint") == fingerprint and p.get("holds") == holds and (not test or p.get("verification") == report):
             return p
-        p.update(fingerprint=fingerprint, verification=report, issues={})
+        p.update(fingerprint=fingerprint, verification=report, holds=holds, issues={})
         for row, ticket in zip(plan["issues"], tickets):
             tasks = [x for x in work if x["ticket"] == ticket["id"]]
             human = [x for x in tasks if x.get("human")]

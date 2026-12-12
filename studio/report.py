@@ -27,6 +27,11 @@ def brief(p, ledger=None):
         parked = sum(len(r["parked"]) for r in rows)
         headline = f"{human} independent checks · {parked} parked tasks"
         action = p.get("verification", {}).get("producer", "Check the upstream producer before dispatch.")
+        if p.get("holds"):
+            hold = p["holds"][0]
+            status = "missing" if not hold["found"] else ", ".join(
+                [name for name, flag in [("detached", hold["detached"]), ("local edits", hold["dirty"])] if flag]) or "present"
+            action = f"{len(hold['affected'])} tasks depend on worktree {hold['worktree']} ({status}). {hold['next']}"
     elif len(done) == len(rows):
         headline, action = "Integrated locally", "All recorded criteria have evidence. No further work scheduled."
     elif ready:
@@ -38,5 +43,5 @@ def brief(p, ledger=None):
     else:
         headline, action = "Candidate ready", "Verify outstanding criteria on " + reviews[0]["title"]
     return dict(headline=headline, next=action, integrated=len(done), total=len(rows), runnable=len(ready),
-                review=len(reviews), blocked=len(blocked), measured_usage=totals if calls else None, net=net,
+                review=len(reviews), blocked=len(blocked) + len(p.get("holds", [])), measured_usage=totals if calls else None, net=net,
                 shipped=[r["title"] for r in done], forecast=None)

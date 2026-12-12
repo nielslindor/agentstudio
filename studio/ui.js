@@ -74,7 +74,7 @@ async function load(){
  }else if(tab==="Observer"){
   render(para("Checking leases, dependencies and branch tips…"));
   const data=await api("observe");
-  render(data.issues.map(x=>panel(x.issue+"  /  "+x.code,para(typeof x.evidence==="string"?x.evidence:JSON.stringify(x.evidence))+'<strong>'+esc(x.next)+'</strong>')).join("")+panel("Outstanding hook signals",data.hooks.length?pre(data.hooks):para("No outstanding events recorded."))+panel("Gate history",pre(r)));
+  render((p.holds||[]).map(h=>panel("Shared hold · "+h.worktree,para(h.next)+pre(h))).join("")+data.issues.map(x=>panel(x.issue+"  /  "+x.code,para(typeof x.evidence==="string"?x.evidence:JSON.stringify(x.evidence))+'<strong>'+esc(x.next)+'</strong>')).join("")+panel("Outstanding hook signals",data.hooks.length?pre(data.hooks):para("No outstanding events recorded."))+panel("Gate history",pre(r)));
  }else if(tab==="Threads"){
   render(rows.map(x=>panel(x.title,para(x.lane+" · "+x.attempts+" attempts")+(x.thread.length?pre(x.thread):""))).join("")+panel("Event history",pre([...p.events].reverse())));
  }else if(tab==="Worktrees"){
