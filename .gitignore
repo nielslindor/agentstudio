@@ -1,0 +1,12 @@
+/.studio/
+.env*
+__pycache__/
+*.py[cod]
+.venv/
+*.jsonl
+*.pem
+*.key
+*.log
+/dist/
+/build/
+*.egg-info/
