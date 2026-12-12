@@ -1,37 +1,69 @@
 """A conductor owns transitions. Workers only return proposals."""
+
 import concurrent.futures as futures
 import subprocess
 import time
 from pathlib import Path
 
-from . import quality, context, agents, gitops as git
-from .core import (digest, encode, event, handoff, load, location, lock, read,
-                   require, save, waiting)
+from . import agents, context, policy, quality
+from . import gitops as git
+from .core import (
+    digest,
+    encode,
+    event,
+    inbox,
+    load,
+    location,
+    lock,
+    read,
+    require,
+    save,
+    waiting,
+)
 
 
 def packet(p, row, tree):
     deps = [path for k in row["needs"] for path in p["issues"][k]["files"]]
     inputs = p["settings"].get("inputs", {}).get(row["id"], [])
-    data = dict(outcome=p["outcome"], instructions=p["instructions"], title=row["title"],
-                criteria=row["criteria"], owned=row["files"], feedback=row["reason"][:1800],
-                source=git.sources(tree, row["files"] + deps + inputs))
+    data = dict(
+        outcome=p["outcome"],
+        instructions=p["instructions"],
+        title=row["title"],
+        criteria=row["criteria"],
+        owned=row["files"],
+        feedback=row["reason"][:1800],
+        source=git.sources(tree, row["files"] + deps + inputs),
+    )
+    data["requirements"] = [
+        dict(kind=x["kind"], criterion=x["criterion"], revision=x["revision"])
+        for x in p.get("trace", [])
+        if x["issue"] == row["id"] and not x.get("superseded")
+    ]
+    excerpts = p["settings"].get("excerpts", {}).get(row["id"], [])
+    for ref in excerpts:
+        name, start, end = ref["file"], ref["start"], ref["end"]
+        require(1 <= start <= end and name not in row["files"], "Invalid read-only excerpt")
+        text = git.sources(tree, [name])[name].splitlines()
+        require(end <= len(text), "Excerpt outside source file")
+        data["source"][f"{name} lines {start}-{end}"] = "\n".join(text[start - 1 : end])
     require(all(x in data["source"] for x in deps + inputs), "Missing dependency or input")
     return data
 
 
 def worker(p, row, data):
-    settings = dict(p["settings"], _pulse=location(p["id"]) / "pulse" / (row["id"] + ".json"))
+    settings = dict(
+        p["settings"], _lane=row["lane"], _pulse=location(p["id"]) / "pulse" / (row["id"] + ".json")
+    )
     records = []
     if row.get("draft") and row["attempts"] == 1:
         files = load(location(p["id"]) / "draft.json")
         records.append(p["intake"])
     elif p["mode"] == "manual":
-        name = location(p["id"]) / "inbox" / (row["id"] + ".json")
+        name = inbox(p, row)
         require(name.exists(), f"Supply a JSON path-to-text map at {name}")
         files = load(name)
     elif p["mode"] == "demo":
-        files = {path: "# " + row["title"] + "\n\n" + p["instructions"] + "\n"
-                 for path in row["files"]}
+        files = {path: "# " + row["title"] + "\n\n" + p["instructions"] + "\n" for path in row["files"]}
     else:
         response, meta = agents.invoke("maker", data, settings)
         records.append(meta)
@@ -41,13 +73,18 @@ def worker(p, row, data):
     git.inspect_files(row, files)
     findings = []
     if p["mode"] == "codex" and row["policy"]["critic"]:
-        critique, meta = agents.invoke("critic", dict(outcome=p["outcome"], criteria=row["criteria"],
-                                                    files=files), settings)
+        critique, meta = agents.invoke(
+            "critic", dict(outcome=p["outcome"], criteria=row["criteria"], files=files), settings
+        )
         records.append(meta)
         findings = critique["findings"]
-        require([f["criterion"] for f in findings] == row["criteria"] and
-                all(f["verdict"] in ("pass", "fail", "human") and f["evidence"].strip()
-                    for f in findings), "Incomplete critique")
+        require(
+            [f["criterion"] for f in findings] == row["criteria"]
+            and all(
+                f["verdict"] in ("pass", "fail", "human") and f["evidence"].strip() for f in findings
+            ),
+            "Incomplete critique",
+        )
     return files, findings, records
 
 
@@ -55,9 +92,13 @@ def verify(p, row):
     command = p["settings"].get("checks", {}).get(row["id"])
     if command:
         require(isinstance(command, list) and all(isinstance(s, str) for s in command), "Expected argv")
-        save(location(p["id"]) / "pulse" / (row["id"] + ".json"), dict(at=int(time.time()), role="test", event="running"))
-        run = subprocess.run(command, cwd=row["tree"], capture_output=True,
-                             timeout=p["settings"].get("timeout", 300))
+        save(
+            location(p["id"]) / "pulse" / (row["id"] + ".json"),
+            dict(at=int(time.time()), role="test", event="running"),
+        )
+        run = subprocess.run(
+            command, cwd=row["tree"], capture_output=True, timeout=p["settings"].get("timeout", 300)
+        )
         log = run.stdout + run.stderr
         path = location(p["id"]) / "checks" / (row["candidate"] + ".log")
         path.write_bytes(log)
@@ -70,8 +111,12 @@ def failed(p, row, error):
     reason = str(error)[:1000] or type(error).__name__
     repeated = row.get("last_failure") == digest(reason)
     row["last_failure"] = digest(reason)
-    retry = (not repeated and row["attempts"] < p["settings"].get("attempts", 2)
-             and p["mode"] == "codex" and reason.startswith("Critique"))
+    retry = (
+        not repeated
+        and row["attempts"] < p["settings"].get("attempts", 2)
+        and p["mode"] == "codex"
+        and reason.startswith(("Critique", "Contract failed"))
+    )
     row.update(state="ready" if retry else "blocked", reason=reason)
     row["thread"].append(dict(role="check", reason=reason, repeated=repeated))
     event(p, "retry" if retry else "blocked", row["id"], reason=reason)
@@ -90,18 +135,37 @@ def finish(p, row, result):
     verify(p, row)
     if auto(p, row):
         return
-    row.update(state="review", reason="Inspect the candidate and record evidence for each criterion.")
+    needs = [f["criterion"] for f in findings if f["verdict"] == "human"]
+    row.update(
+        state="review",
+        reason=("Missing evidence for " + " / ".join(needs))
+        if needs
+        else "No full check contract. Supply a trusted test or record observations.",
+    )
     event(p, "review", row["id"], sha=row["candidate"])
 
 
 def auto(p, row):
     rules = p["settings"].get("contracts", {}).get(row["id"])
-    if not rules or any(r["kind"] == "human" for r in rules):
+    local_text = (
+        p["mode"] == "codex"
+        and not rules
+        and p["settings"].get("text_review", True)
+        and Path(p["target"]) == location(p["id"]) / "output"
+        and all(name.endswith((".md", ".txt")) for name in row["files"])
+        and row.get("findings")
+        and all(f["verdict"] == "pass" for f in row["findings"])
+    )
+    if not local_text and (not rules or any(r["kind"] == "human" for r in rules)):
         return False
     if git.head(p["target"]) != row["base"]:
         git.refresh(p, row)
         verify(p, row)
-    evidence = quality.proofs(row, rules)
+    evidence = (
+        [dict(f, check="independent model reading", sha=row["candidate"]) for f in row["findings"]]
+        if local_text
+        else quality.proofs(row, rules)
+    )
     require(evidence, "No evidence")
     git.integrate(p, row)
     row.update(state="done", evidence=evidence, reason="")
@@ -113,8 +177,10 @@ def certify(project, issue, sha, settings):
     with lock(location(project) / "lease"):
         p = read(project)
         row = p["issues"][issue]
-        require(p["mode"] != "mirror" and row["state"] == "review" and row["candidate"] == sha,
-                "Stale or external candidate")
+        require(
+            p["mode"] != "mirror" and row["state"] == "review" and row["candidate"] == sha,
+            "Stale or external candidate",
+        )
         git.verify_candidate(p, row)
         for key in ("contracts", "checks"):
             if issue in settings.get(key, {}):
@@ -129,8 +195,13 @@ def run(project, limit=8, jobs=3):
     require(1 <= jobs <= 8 and 1 <= limit <= 100, "Use 1–8 jobs and 1–100 attempts")
     with lock(location(project) / "lease"), futures.ThreadPoolExecutor(jobs) as pool:
         p = read(project)
-        require(p["mode"] != "mirror", "Mirror only. Use its upstream producer.")
+        p["admission"] = policy.admit(p)
+        if p["admission"]["action"] == "skip" and not any(
+            r["state"] == "running" for r in p["issues"].values()
+        ):
+            return p
         active = {}
+        initial_events = len(p["events"])
         for row in p["issues"].values():
             if row["state"] == "running":
                 failed(p, row, "Interrupted. Inspect the worktree and retry explicitly.")
@@ -139,7 +210,16 @@ def run(project, limit=8, jobs=3):
             for row in sorted(p["issues"].values(), key=lambda r: r["attempts"]):
                 if not limit or len(active) >= jobs:
                     break
-                if row["state"] != "ready" or row["lane"] in busy or waiting(p, row):
+                if not policy.eligible(p, row) or row["lane"] in busy:
+                    continue
+                if p["mode"] == "manual" and not inbox(p, row).exists():
+                    offer = policy.transfer(p, row)
+                    if offer:
+                        save(location(project) / "handoffs" / (offer["signature"] + ".json"), offer)
+                        row["transferred"] = offer["signature"]
+                        event(
+                            p, "handoff", row["id"], recipient=offer["to"], signature=offer["signature"]
+                        )
                     continue
                 row.update(state="running", attempts=row["attempts"] + 1, started=int(time.time()))
                 limit -= 1
@@ -148,10 +228,13 @@ def run(project, limit=8, jobs=3):
                     tree = git.prepare(p, row)
                     data = packet(p, row, tree)
                     row["packet_chars"] = len(encode(data))
-                    row["policy"] = context.policy(p, row)
-                    if row.get("draft") and row["attempts"] == 1 and not row["policy"]["recent_rejection"] and p["settings"].get("critic") != "always":
-                        row["policy"].update(critic=False, reason="direct draft")
-                    save(location(project) / "handoffs" / (row["id"] + ".json"), handoff(p, row))
+                    row["policy"] = policy.route(p, row, data)
+                    require(
+                        row["packet_chars"] <= p["settings"].get("chars", 48000)
+                        or p["mode"] != "codex"
+                        or not row["policy"]["maker"],
+                        "Context budget exceeded. Select excerpts before sending a model request.",
+                    )
                     event(p, "prepared", row["id"], base=row["base"])
                     active[pool.submit(worker, p, row, data)] = row
                     busy.add(row["lane"])
@@ -165,7 +248,9 @@ def run(project, limit=8, jobs=3):
                     finish(p, row, job.result())
                 except Exception as e:
                     failed(p, row, e)
-        event(p, "idle")
+        p["admission"] = policy.admit(p)
+        if len(p["events"]) > initial_events:
+            event(p, "idle")
         return p
 
 
@@ -177,8 +262,12 @@ def decide(project, issue, action, sha="", note="", evidence=None):
         if action in ("accept", "refresh", "reject"):
             require(row["state"] == "review" and row["candidate"] == sha, "Stale review")
         if action == "accept":
-            require(isinstance(evidence, list) and len(evidence) == len(row["criteria"]) and
-                    all(isinstance(s, str) and s.strip() for s in evidence), "Evidence per criterion required")
+            require(
+                isinstance(evidence, list)
+                and len(evidence) == len(row["criteria"])
+                and all(isinstance(s, str) and s.strip() for s in evidence),
+                "Evidence per criterion required",
+            )
             require(not waiting(p, row), "Dependency outstanding")
             git.integrate(p, row)
             row.update(state="done", evidence=evidence, reason="")
@@ -191,7 +280,10 @@ def decide(project, issue, action, sha="", note="", evidence=None):
                 return p
             row["reason"] = "Base changed. Recheck all criteria against the new commit."
         elif action in ("park", "reject"):
-            require(row["state"] in ("ready", "review", "blocked") and note.strip(), "Specify cause and retest")
+            require(
+                row["state"] in ("ready", "review", "blocked") and note.strip(),
+                "Specify cause and retest",
+            )
             row.update(state="blocked", reason=note)
         elif action == "retry":
             require(row["state"] == "blocked" and note.strip(), "Explain what changed")

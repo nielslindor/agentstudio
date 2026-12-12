@@ -1,4 +1,5 @@
 """Independent, read-only diagnosis. Time alone never implies failure."""
+
 import json
 import os
 import shlex
@@ -9,17 +10,33 @@ import uuid
 from pathlib import Path
 
 from . import gitops as git
-from .core import digest, home, load, location, lock, read, require, save, waiting
+from .core import (
+    digest,
+    home,
+    inbox,
+    load,
+    location,
+    lock,
+    read,
+    require,
+    save,
+    waiting,
+)
 
-HOOKS = ("SessionStart UserPromptSubmit PreToolUse PermissionRequest PostToolUse "
-         "PreCompact PostCompact SubagentStart SubagentStop Stop SessionEnd").split()
+HOOKS = (
+    "SessionStart UserPromptSubmit PreToolUse PermissionRequest PostToolUse "
+    "PreCompact PostCompact SubagentStart SubagentStop Stop SessionEnd"
+).split()
 
 
 def hook_config():
     cmd = [sys.executable, str(Path(__file__).with_name("hook.py")), str(home())]
     command = subprocess.list2cmdline(cmd) if os.name == "nt" else shlex.join(cmd)
-    config = {"hooks": {name: [{"hooks": [{"type": "command", "command": command, "timeout": 5}]}]
-                        for name in HOOKS}}
+    config = {
+        "hooks": {
+            name: [{"hooks": [{"type": "command", "command": command, "timeout": 5}]}] for name in HOOKS
+        }
+    }
     path = home() / "hooks.json"
     save(path, config)
     return path
@@ -31,8 +48,10 @@ def record_hook(payload):
     session = digest(str(payload.get("session_id", "")))[:16]
     call = digest(str(payload.get("tool_use_id") or payload.get("tool_name") or ""))[:16]
     now = time.time_ns()
-    save(home() / "hooks" / session / f"{now}-{uuid.uuid4().hex[:8]}.json",
-         dict(at=now // 10**9, event=name, call=call))
+    save(
+        home() / "hooks" / session / f"{now}-{uuid.uuid4().hex[:8]}.json",
+        dict(at=now // 10**9, event=name, call=call),
+    )
 
 
 def hooks(now, quiet):
@@ -49,8 +68,14 @@ def hooks(now, quiet):
                 pending.clear()
         for item in pending.values():
             if now - item["at"] >= quiet:
-                alerts.append(dict(session=folder.name, last=item["event"], age=now-item["at"],
-                                   next="Check the approval surface or missing tool completion."))
+                alerts.append(
+                    dict(
+                        session=folder.name,
+                        last=item["event"],
+                        age=now - item["at"],
+                        next="Check the approval surface or missing tool completion.",
+                    )
+                )
     return alerts
 
 
@@ -78,9 +103,11 @@ def diagnose(project, quiet=120, now=None):
         state = row["state"]
         reason = row["reason"]
         deps = waiting(p, row)
+
         def result(code, proof, action, roots=None):
             reports[k] = dict(issue=k, code=code, evidence=proof, next=action, roots=roots or [k])
             return reports[k]
+
         if state == "done":
             return result("integrated", row.get("candidate", "upstream done"), "No action")
         if p["mode"] == "mirror":
@@ -94,38 +121,65 @@ def diagnose(project, quiet=120, now=None):
             return result("dependency", ", ".join(deps), "Resolve " + ", ".join(roots), roots)
         if state == "running":
             if not leased:
-                return result("interrupted", "Running state without coordinator lease",
-                              "Inspect Git, run to park interrupted work, then retry with a reason.")
+                return result(
+                    "interrupted",
+                    "Running state without coordinator lease",
+                    "Inspect Git, run to park interrupted work, then retry with a reason.",
+                )
             pulse = location(project) / "pulse" / (k + ".json")
             last = load(pulse) if pulse.exists() else {}
             at = max(last.get("at", 0), row["started"])
             age = max(0, now - at)
-            proof = f"{last.get('role', 'prepare')} / {last.get('event', 'leased')} / {age}s since activity"
+            proof = (
+                f"{last.get('role', 'prepare')} / {last.get('event', 'leased')} / {age}s since activity"
+            )
             if age >= quiet:
-                return result("quiet", proof, "Lease held. Inspect the last phase and timeout. Cause unknown.")
+                return result(
+                    "quiet", proof, "Lease held. Inspect the last phase and timeout. Cause unknown."
+                )
             return result("active", proof, "Allow the bounded attempt to finish.")
         if row.get("tree"):
             try:
                 tree = git.verify_tree(p, row)
                 if git.head(tree) != row.get("candidate", row["base"]):
-                    return result("branch-moved", row["branch"], "Compare HEAD to the recorded candidate.")
+                    return result(
+                        "branch-moved", row["branch"], "Compare HEAD to the recorded candidate."
+                    )
                 git.clean(tree)
             except Exception as e:
-                return result("checkout", str(e), "Check worktree list, branch and local edits. Do not reset.")
+                return result(
+                    "checkout", str(e), "Check worktree list, branch and local edits. Do not reset."
+                )
         if state == "blocked":
             if row.get("test", {}).get("exit"):
-                return result("check-failed", row["test"], "Read checks/<sha>.log and reproduce the first failure.")
+                return result(
+                    "check-failed", row["test"], "Read checks/<sha>.log and reproduce the first failure."
+                )
             if row["thread"] and row["thread"][-1].get("repeated"):
-                return result("no-progress", reason, "Change the approach or split the failing criterion.")
+                return result(
+                    "no-progress", reason, "Change the approach or split the failing criterion."
+                )
             if "budget" in reason.lower():
-                return result("context-limit", reason, "Narrow input files or split the issue without dropping criteria.")
+                return result(
+                    "context-limit",
+                    reason,
+                    "Narrow input files or split the issue without dropping criteria.",
+                )
             return result("blocked", reason, "Resolve the recorded cause and retry with new evidence.")
         if state == "review":
             if tip == row["candidate"]:
                 return result("reconcile", tip, "Record acceptance after checking integration.")
             if tip != row["base"]:
-                return result("stale-base", str(tip), "Refresh the candidate and repeat checks before accepting.")
+                return result(
+                    "stale-base", str(tip), "Refresh the candidate and repeat checks before accepting."
+                )
             return result("review", row["candidate"], "Inspect the diff and supply criterion evidence.")
+        if p["mode"] == "manual" and not inbox(p, row).exists():
+            return result(
+                "awaiting-input",
+                row.get("transferred", "No external assignment"),
+                "Submit the owned file map to the issue inbox.",
+            )
         return result("runnable", row["lane"], "Dispatch this lane.")
 
     for k in p["issues"]:

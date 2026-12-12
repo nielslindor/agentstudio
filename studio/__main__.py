@@ -1,25 +1,81 @@
 """CLI for headless, desktop and container use."""
+
 import argparse
 import json
 import sys
 import time
 from pathlib import Path
 
-from . import context, engine, github, gitops, intake, kickback, observer, quality, report
-from .core import create, handoff, home, load, location, projects, read, require, save, waiting
+from . import (
+    context,
+    engine,
+    github,
+    gitops,
+    intake,
+    intent,
+    kickback,
+    observer,
+    policy,
+    quality,
+    replay,
+    report,
+    session,
+    steering,
+)
+from .core import (
+    create,
+    digest,
+    home,
+    inbox,
+    load,
+    projects,
+    read,
+    require,
+    save,
+    waiting,
+)
 
 
 def summary(p):
-    return dict(id=p["id"], outcome=p["outcome"], mode=p["mode"], target=p["target"],
-                issues=[dict(id=k, state=r["state"], waiting=waiting(p, r), lane=r["lane"],
-                             candidate=r.get("candidate"), tree=r.get("tree"), reason=r["reason"])
-                        for k, r in p["issues"].items()])
+    return dict(
+        id=p["id"],
+        outcome=p["outcome"],
+        mode=p["mode"],
+        target=p["target"],
+        issues=[
+            dict(
+                id=k,
+                state=r["state"],
+                waiting=waiting(p, r),
+                lane=r["lane"],
+                candidate=r.get("candidate"),
+                tree=r.get("tree"),
+                reason=r["reason"],
+            )
+            for k, r in p["issues"].items()
+        ],
+    )
 
 
 def cli():
     parser = argparse.ArgumentParser(prog="python -m studio", description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
-    for name in ("demo", "hooks", "doctor"):
+    s = sub.add_parser("pin")
+    s.add_argument("file", type=Path)
+    s = sub.add_parser("resolve")
+    s.add_argument("session")
+    s.add_argument("--follow", type=int, default=0, help="Seconds to wait for the active turn")
+    s.add_argument("--after", type=int, default=0, help="Require a turn starting after this line")
+    s = sub.add_parser("trace")
+    s.add_argument("name")
+    s.add_argument("session", type=Path)
+    s.add_argument("--mapping", type=Path)
+    s = sub.add_parser("steer")
+    s.add_argument("project")
+    s.add_argument("file", type=Path)
+    s.add_argument("--patch", type=Path)
+    s.add_argument("--settings", type=Path)
+    for name in ("replay", "demo", "hooks", "doctor"):
         sub.add_parser(name)
     for name in ("capture", "init"):
         s = sub.add_parser(name)
@@ -37,12 +93,26 @@ def cli():
     s = sub.add_parser("kickback")
     s.add_argument("root", type=Path)
     s.add_argument("--test", action="store_true")
+    s.add_argument("--thread")
     s = sub.add_parser("release")
     s.add_argument("manifest", type=Path)
     s.add_argument("--watch", type=int, default=0, help="maximum seconds")
     s = sub.add_parser("serve")
     s.add_argument("--port", type=int, default=7331)
-    for name in ("brief", "retro", "certify", "run", "watch", "diagnose", "trees", "handoff", "submit", "decide", "diff"):
+    for name in (
+        "coverage",
+        "brief",
+        "retro",
+        "certify",
+        "run",
+        "watch",
+        "diagnose",
+        "trees",
+        "handoff",
+        "submit",
+        "decide",
+        "diff",
+    ):
         s = sub.add_parser(name)
         s.add_argument("project")
         if name in ("certify", "handoff", "submit", "decide", "diff"):
@@ -67,13 +137,43 @@ def cli():
             s.add_argument("--quiet", type=int, default=120)
     a = parser.parse_args()
     action = a.action
+    if action == "pin":
+        return {"file": str(a.file.resolve()), "sha256": digest(a.file.read_text(encoding="utf-8-sig"))}
+    if action == "resolve":
+        return session.export(a.session, a.follow, a.after)
+    if action == "replay":
+        return replay.replay()
+    if action == "trace":
+        record = intent.capture(a.name, intent.messages(a.session))
+        if a.mapping:
+            record = intent.reconcile(a.name, load(a.mapping))
+        out = home() / "intent" / (a.name + ".md")
+        out.write_text(intent.markdown(record), encoding="utf-8")
+        return dict(intent.view(record), file=str(out))
+    if action == "coverage":
+        return steering.progress(read(a.project))
+    if action == "steer":
+        p = steering.apply(
+            a.project,
+            a.file.read_text(encoding="utf-8-sig"),
+            load(a.patch) if a.patch else None,
+            load(a.settings).get("contracts") if a.settings else None,
+        )
+        return summary(p)
     if action == "serve":
         from .web import serve
+
         return serve(a.port)
     if action == "doctor":
         import shutil
-        return dict(python=sys.version.split()[0], git=shutil.which("git"), codex=shutil.which("codex"),
-                    storage=str(home()), hooks=observer.hooks(int(time.time()), 120))
+
+        return dict(
+            python=sys.version.split()[0],
+            git=shutil.which("git"),
+            codex=shutil.which("codex"),
+            storage=str(home()),
+            hooks=observer.hooks(int(time.time()), 120),
+        )
     if action == "hooks":
         return {"configuration": str(observer.hook_config())}
     if action == "audit":
@@ -85,14 +185,19 @@ def cli():
     if action == "demo":
         return summary(intake.demo())
     if action == "kickback":
-        return summary(kickback.sync(a.root, a.test))
+        return report.brief(kickback.sync(a.root, a.test, a.thread))
     if action in ("capture", "init"):
         settings = load(a.settings) if a.settings else {}
         require("_pulse" not in settings, "Reserved key")
         if action == "capture":
-            return summary(intake.capture(a.file.read_text(encoding="utf-8-sig"), settings, a.target, a.force))
-        return summary(create(load(a.file), target=a.target, mode="manual" if a.manual else "codex",
-                              settings=settings))
+            return summary(
+                intake.capture(a.file.read_text(encoding="utf-8-sig"), settings, a.target, a.force)
+            )
+        return summary(
+            create(
+                load(a.file), target=a.target, mode="manual" if a.manual else "codex", settings=settings
+            )
+        )
     if action == "brief":
         return report.brief(read(a.project), load(a.ledger) if a.ledger else None)
     if action == "retro":
@@ -112,7 +217,7 @@ def cli():
     p = read(a.project)
     row = p["issues"][a.issue]
     if action == "handoff":
-        return handoff(p, row)
+        return policy.transfer(p, row) or {"action": "skip", "reason": "No new eligible transfer"}
     if action == "diff":
         tree = gitops.verify_tree(p, row)
         print(gitops.git(tree, "diff", "--no-ext-diff", row["base"], row["candidate"]))
@@ -121,7 +226,7 @@ def cli():
         require(p["mode"] == "manual" and row["state"] in ("ready", "blocked"), "Not accepting input")
         files = load(a.file)
         gitops.inspect_files(row, files)
-        save(location(p["id"]) / "inbox" / (a.issue + ".json"), files)
+        save(inbox(p, row), files)
         return {"received": list(files)}
 
 

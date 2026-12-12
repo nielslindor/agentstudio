@@ -1,4 +1,5 @@
 """Durable plans, issue graph, leases and compact handoffs."""
+
 import hashlib
 import json
 import os
@@ -58,9 +59,11 @@ def lock(path):
         try:
             if os.name == "nt":
                 import msvcrt
+
                 msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
             else:
                 import fcntl
+
                 fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as e:
             raise ValueError("Busy. Another operator holds this lease.") from e
@@ -77,8 +80,10 @@ def read(project):
 
 
 def projects():
-    return [read(x.parent.name) for x in sorted((home() / "projects").glob("*/state.json"),
-                                               key=lambda x: -x.stat().st_mtime)]
+    return [
+        read(x.parent.name)
+        for x in sorted((home() / "projects").glob("*/state.json"), key=lambda x: -x.stat().st_mtime)
+    ]
 
 
 def validate(plan):
@@ -97,14 +102,21 @@ def validate(plan):
         require(isinstance(row["title"], str) and row["title"].strip(), "Give each issue a title")
         for field in ("needs", "criteria", "files"):
             items = row[field]
-            require(isinstance(items, list) and all(isinstance(s, str) and s.strip() for s in items),
-                    f"Invalid {field}")
+            require(
+                isinstance(items, list) and all(isinstance(s, str) and s.strip() for s in items),
+                f"Invalid {field}",
+            )
         require(row["criteria"] and row["files"], "Define acceptance and owned paths")
         for path in row["files"]:
             safe_path(path)
             name = path.casefold()
-            require(all(name != x and not name.startswith(x + "/") and not x.startswith(name + "/")
-                        for x in paths), "Overlapping file ownership")
+            require(
+                all(
+                    name != x and not name.startswith(x + "/") and not x.startswith(name + "/")
+                    for x in paths
+                ),
+                "Overlapping file ownership",
+            )
             paths.add(name)
         remaining[k] = set(row["needs"])
     done = set()
@@ -119,11 +131,13 @@ def validate(plan):
 def safe_path(path):
     require(len(path) <= 220, "Path too long")
     for part in path.split("/"):
-        require(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", part)
-                and not part.endswith(".")
-                and not re.fullmatch(r"(?i)(con|aux|nul|prn|com\d|lpt\d)(\..*)?", part)
-                and not re.search(r"(?i)(^credentials|^secrets?\.|\.(env|key|pem|pfx|p12)$)", part),
-                "Unsafe or sensitive path")
+        require(
+            re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", part)
+            and not part.endswith(".")
+            and not re.fullmatch(r"(?i)(con|aux|nul|prn|com\d|lpt\d)(\..*)?", part)
+            and not re.search(r"(?i)(^credentials|^secrets?\.|\.(env|key|pem|pfx|p12)$)", part),
+            "Unsafe or sensitive path",
+        )
 
 
 def create(plan, raw="", target=None, mode="codex", settings=None):
@@ -132,10 +146,19 @@ def create(plan, raw="", target=None, mode="codex", settings=None):
     require(mode in ("codex", "manual", "demo", "mirror"), "Unknown engine")
     root = location(uid)
     root.mkdir(parents=True)
-    p = dict(id=uid, created=int(time.time()), raw=raw, mode=mode, target=str(Path(target).resolve())
-             if target else str(root / "output"), events=[], settings=settings or {},
-             outcome=plan["outcome"], instructions=plan["instructions"], thoughts=plan["thoughts"],
-             issues={})
+    p = dict(
+        id=uid,
+        created=int(time.time()),
+        raw=raw,
+        mode=mode,
+        target=str(Path(target).resolve()) if target else str(root / "output"),
+        events=[],
+        settings=settings or {},
+        outcome=plan["outcome"],
+        instructions=plan["instructions"],
+        thoughts=plan["thoughts"],
+        issues={},
+    )
     for row in plan["issues"]:
         item = {k: row[k] for k in ("id", "title", "lane", "needs", "criteria", "files")}
         item.update(state="ready", attempts=0, reason="", thread=[], branch=f"studio/{uid}/{row['id']}")
@@ -148,12 +171,7 @@ def waiting(p, row):
     return [i for i in row["needs"] if p["issues"][i]["state"] != "done"]
 
 
-def handoff(p, row):
-    return dict(project=p["id"], target=p["target"], outcome=p["outcome"], instructions=p["instructions"],
-                issue={k: v for k, v in row.items() if k != "thread"}, waiting=waiting(p, row),
-                recent=row["thread"][-2:], next={
-                    "ready": "Resolve dependencies, then run a bounded attempt.",
-                    "running": "Inspect lease and checkout before recovery.",
-                    "blocked": "Resolve the recorded cause and retry.",
-                    "review": "Check every criterion against this exact candidate.",
-                    "done": "Integrated. Reuse the recorded evidence."}[row["state"]])
+def inbox(p, row):
+    version = row.get("revision", 1)
+    suffix = f"-v{version}" if version > 1 else ""
+    return location(p["id"]) / "inbox" / (row["id"] + suffix + ".json")

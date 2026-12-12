@@ -1,13 +1,13 @@
 """Loopback desk. Only CLI operators can authorize checks, targets and publication."""
+
 import json
 import secrets
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
 
-from . import context, engine, gitops, intake, observer, quality, report
+from . import context, engine, gitops, intake, observer, quality, report, steering
 from .core import home, load, projects, read, require
 
 TOKEN = secrets.token_urlsafe(32)
@@ -19,6 +19,7 @@ def background(fn):
     require(BUSY.acquire(blocking=False), "The desk is already dispatching a request")
     ident = secrets.token_hex(8)
     JOBS[ident] = {"state": "running"}
+
     def execute():
         try:
             p = fn()
@@ -27,6 +28,7 @@ def background(fn):
             JOBS[ident] = {"state": "error", "error": str(e)[:800]}
         finally:
             BUSY.release()
+
     threading.Thread(target=execute, daemon=True).start()
     return {"job": ident}
 
@@ -48,6 +50,8 @@ def call(route, data):
     uid = p["id"]
     if route == "detail":
         return dict(project=p, report=report.brief(p), retro=quality.retrospective(p))
+    if route == "steer":
+        return background(lambda: steering.apply(uid, data["raw"]))
     if route == "observe":
         return dict(issues=observer.diagnose(uid), hooks=observer.hooks(int(time.time()), 120))
     if route == "trees":
@@ -59,8 +63,14 @@ def call(route, data):
         tree = gitops.verify_tree(p, row)
         return gitops.git(tree, "diff", "--no-ext-diff", row["base"], row["candidate"])[:80000]
     if route == "decide":
-        engine.decide(uid, row["id"], data["action"], data.get("sha", ""),
-                      data.get("note", ""), data.get("evidence", []))
+        engine.decide(
+            uid,
+            row["id"],
+            data["action"],
+            data.get("sha", ""),
+            data.get("note", ""),
+            data.get("evidence", []),
+        )
         return True
     raise ValueError("Unknown route")
 
@@ -75,8 +85,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", mime + "; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; "
-                         "object-src 'none'; base-uri 'none'; style-src 'self' 'unsafe-inline'")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; frame-ancestors 'none'; "
+            "object-src 'none'; base-uri 'none'; style-src 'self' 'unsafe-inline'",
+        )
         self.send_header("Content-Length", str(len(content)))
         self.end_headers()
         self.wfile.write(content)
@@ -85,17 +98,26 @@ class Handler(BaseHTTPRequestHandler):
         return self.headers.get("Host") == f"127.0.0.1:{self.server.server_port}"
 
     def do_GET(self):
-        files = {"/": ("desk.html", "text/html"), "/ui.css": ("ui.css", "text/css"),
-                 "/ui.js": ("ui.js", "text/javascript")}
+        files = {
+            "/": ("desk.html", "text/html"),
+            "/ui.css": ("ui.css", "text/css"),
+            "/ui.js": ("ui.js", "text/javascript"),
+        }
         if not self.valid() or self.path not in files:
             return self.send("{}", status=404)
         name, mime = files[self.path]
-        self.send(Path(__file__).with_name(name).read_text(encoding="utf-8").replace("__TOKEN__", TOKEN), mime)
+        self.send(
+            Path(__file__).with_name(name).read_text(encoding="utf-8").replace("__TOKEN__", TOKEN), mime
+        )
 
     def do_POST(self):
         try:
-            require(self.valid() and self.headers.get("X-Desk") == TOKEN and
-                    self.headers.get("Origin") == "http://" + self.headers["Host"], "Invalid origin")
+            require(
+                self.valid()
+                and self.headers.get("X-Desk") == TOKEN
+                and self.headers.get("Origin") == "http://" + self.headers["Host"],
+                "Invalid origin",
+            )
             size = int(self.headers["Content-Length"])
             require(0 < size <= 100000, "Request too large")
             data = json.loads(self.rfile.read(size))

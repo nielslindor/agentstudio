@@ -1,8 +1,9 @@
 """Read local session envelopes. Never return transcripts or raw tool names."""
+
 import json
+import os
 from collections import Counter
 from pathlib import Path
-import os
 
 from .core import digest, encode, home, load, lock, require, save
 
@@ -57,16 +58,24 @@ def audit(file):
     last = records[-1].get("input_tokens", 0) if records else 0
     advice = []
     if counts["repeated_catalogs"]:
-        advice.append("Compare fresh lean and full roles on the same packet. Catalogs recur in this log.")
+        advice.append(
+            "Compare fresh lean and full roles on the same packet. Catalogs recur in this log."
+        )
     if counts["largest_result_bytes"] > 16000:
         advice.append("Keep full results on disk. Send the failing excerpt and artifact path.")
-    if window and last >= .7 * window:
+    if window and last >= 0.7 * window:
         advice.append("Start a fresh role from the issue handoff before the next large call.")
     if not records:
         advice.append("No recognized usage records. Token cost is unknown.")
-    return dict(models=sorted(models), requests=len(records), last_input=last, window=window,
-                usage_source="usage" if usages else "legacy" if legacy else "unknown",
-                advice=advice, **counts)
+    return dict(
+        models=sorted(models),
+        requests=len(records),
+        last_input=last,
+        window=window,
+        usage_source="usage" if usages else "legacy" if legacy else "unknown",
+        advice=advice,
+        **counts,
+    )
 
 
 def sessions():
@@ -89,16 +98,29 @@ def learn(p, row, outcome):
         marker = digest(p["id"] + row["id"] + row["candidate"])
         if any(s["id"] == marker for s in entry):
             return
-        entry.append(dict(id=marker, outcome=outcome, attempts=row["attempts"],
-                          chars=row.get("packet_chars", 0), tokens=sum(
-                              (r.get("usage") or {}).get("input_tokens", 0) for r in row["thread"])))
+        entry.append(
+            dict(
+                id=marker,
+                outcome=outcome,
+                attempts=row["attempts"],
+                chars=row.get("packet_chars", 0),
+                tokens=sum((r.get("usage") or {}).get("input_tokens", 0) for r in row["thread"]),
+            )
+        )
         stats[family(p, row)] = entry[-20:]
         save(root, stats)
 
 
 def family(p, row):
-    return digest(encode([p["settings"].get("scope", p["id"]), row["lane"],
-                          sorted({Path(x).suffix for x in row["files"]})]))
+    return digest(
+        encode(
+            [
+                p["settings"].get("scope", p["id"]),
+                row["lane"],
+                sorted({Path(x).suffix for x in row["files"]}),
+            ]
+        )
+    )
 
 
 def policy(p, row):
@@ -110,6 +132,10 @@ def policy(p, row):
     # A previous rejection adds review. Stable lanes can skip an optional model critique only.
     optional = p["settings"].get("critic", "adaptive")
     review = rejected or optional == "always" or not stable
-    return dict(samples=len(history), critic=review, recent_rejection=rejected,
-                mean_input=sum(x["tokens"] for x in recent) // max(len(recent), 1),
-                reason="recent rejection" if rejected else "stable first passes" if not review else "verify")
+    return dict(
+        samples=len(history),
+        critic=review,
+        recent_rejection=rejected,
+        mean_input=sum(x["tokens"] for x in recent) // max(len(recent), 1),
+        reason="recent rejection" if rejected else "stable first passes" if not review else "verify",
+    )
