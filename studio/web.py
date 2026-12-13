@@ -49,7 +49,7 @@ def call(route, data):
     p = read(data["id"])
     uid = p["id"]
     if route == "detail":
-        return dict(project=p, report=report.brief(p), retro=quality.retrospective(p))
+        return dict(project=p, coverage=steering.progress(p), report=report.brief(p), retro=quality.retrospective(p))
     if route == "steer":
         return background(lambda: steering.apply(uid, data["raw"]))
     if route == "observe":
