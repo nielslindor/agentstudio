@@ -1,0 +1,1 @@
+I just want a little offline packing checklist as a single HTML file with inline CSS and JS. A hiker should be able to add an item, cross it off, see the remaining count and close the tab without losing changes. Handle duplicate names, don't add blanks. No network. A route map can wait.

@@ -1,0 +1,11 @@
+**
+!studio/
+!studio/**
+!examples/
+!examples/**
+!tests/
+!tests/**
+**/__pycache__/
+**/*.pyc
+**/.env*
+**/*.jsonl

@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Agent Studio</title>
+    <meta name="desk" content="__TOKEN__" />
+    <link rel="stylesheet" href="/ui.css" />
+    <script defer src="/ui.js"></script>
+  </head>
+  <body>
+    <aside>
+      <div class="brand">
+        <svg viewBox="0 0 42 38" width="35" aria-hidden="true">
+          <path
+            fill="currentColor"
+            d="M0 33 16 4h9L9 33zm14 0L27 9l5 9-9 15zm14 0 6-11 6 11z"
+          /></svg
+        >Agent Studio
+      </div>
+      <button id="new" class="primary">＋ &nbsp; New brief</button
+      ><small>Workspaces</small>
+      <nav id="projects"></nav>
+      <footer>
+        <span class="dot"></span> Local workspace<button id="demo">
+          Try demo
+        </button>
+      </footer>
+    </aside>
+    <div class="shell">
+      <header>
+        <span id="crumb">Production desk</span
+        ><span id="busy" role="status"></span
+        ><button id="refresh" title="Refresh workspace">
+          ↻ &nbsp; Refresh
+        </button>
+      </header>
+      <main>
+        <div id="hero"></div>
+        <nav id="tabs"></nav>
+        <section id="view"></section>
+      </main>
+    </div>
+    <dialog id="modal"><div id="modalbody"></div></dialog>
+    <div id="notice" role="alert" hidden></div>
+  </body>
+</html>
